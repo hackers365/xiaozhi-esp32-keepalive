@@ -19,7 +19,6 @@
 #include <atomic>
 
 #define MQTT_PING_INTERVAL_SECONDS 90
-#define MQTT_RECONNECT_INTERVAL_MS 60000
 
 #define MQTT_PROTOCOL_SERVER_HELLO_EVENT (1 << 0)
 
@@ -51,9 +50,18 @@ private:
     int udp_port_;
     uint32_t local_sequence_;
     uint32_t remote_sequence_;
-    esp_timer_handle_t reconnect_timer_;
+    esp_timer_handle_t reconnect_timer_ = nullptr;
+    size_t reconnect_attempt_ = 0;
+    bool maintain_connection_ = false;
+    bool opening_channel_ = false;
+    bool closing_channel_ = false;
 
     bool StartMqttClient(bool report_error=false);
+    bool OpenAudioChannelInternal(bool report_error);
+    bool EnsureConnected(bool report_error);
+    void CloseAudioChannelInternal(bool send_goodbye, bool notify_closed);
+    void ScheduleReconnect(bool immediate);
+    void ResetReconnectBackoff();
     void ParseServerHello(const cJSON* root);
     std::string DecodeHexString(const std::string& hex_string);
 
