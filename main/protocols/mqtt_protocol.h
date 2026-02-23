@@ -53,7 +53,9 @@ private:
     uint32_t remote_sequence_;
     esp_timer_handle_t reconnect_timer_;
 
+    void ScheduleReconnect();
     bool StartMqttClient(bool report_error=false);
+    bool OpenAudioChannelInternal(bool report_error);
     void ParseServerHello(const cJSON* root);
     std::string DecodeHexString(const std::string& hex_string);
 
