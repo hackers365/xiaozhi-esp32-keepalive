@@ -78,6 +78,12 @@ void Protocol::SendMcpMessage(const std::string& payload) {
     SendText(message);
 }
 
+void Protocol::SendCustomHeartbeat() {
+    // Compatibility heartbeat: only send type and session_id.
+    std::string message = "{\"type\":\"custom\",\"session_id\":\"" + session_id_ + "\"}";
+    SendText(message);
+}
+
 bool Protocol::IsTimeout() const {
     const int kTimeoutSeconds = 120;
     auto now = std::chrono::steady_clock::now();

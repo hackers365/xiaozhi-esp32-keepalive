@@ -18,6 +18,7 @@
 #include <font_awesome.h>
 
 #define TAG "Application"
+#define CUSTOM_HEARTBEAT_INTERVAL_SECONDS 30
 
 
 Application::Application() {
@@ -105,7 +106,6 @@ void Application::Initialize() {
         switch (event) {
             case NetworkEvent::Scanning:
                 display->ShowNotification(Lang::Strings::SCANNING_WIFI, 30000);
-                xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
             case NetworkEvent::Connecting: {
                 if (data.empty()) {
@@ -247,8 +247,15 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            heartbeat_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
+
+            if (heartbeat_ticks_ % CUSTOM_HEARTBEAT_INTERVAL_SECONDS == 0) {
+                if (protocol_ && protocol_->IsAudioChannelOpened() && !protocol_->session_id().empty()) {
+                    protocol_->SendCustomHeartbeat();
+                }
+            }
         
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
@@ -278,17 +285,24 @@ void Application::HandleNetworkConnectedEvent() {
         }, "activation", 4096 * 2, this, 2, &activation_task_handle_);
     }
 
+    if (protocol_ && !protocol_->IsAudioChannelOpened()) {
+        Schedule([this]() {
+            if (protocol_ && !protocol_->IsAudioChannelOpened()) {
+                protocol_->Start();
+            }
+        });
+    }
+
     // Update the status bar immediately to show the network state
     auto display = Board::GetInstance().GetDisplay();
     display->UpdateStatusBar(true);
 }
 
 void Application::HandleNetworkDisconnectedEvent() {
-    // Close current conversation when network disconnected
-    auto state = GetDeviceState();
-    if (state == kDeviceStateConnecting || state == kDeviceStateListening || state == kDeviceStateSpeaking) {
+    // Close transport when network disconnected
+    if (protocol_ && protocol_->IsAudioChannelOpened()) {
         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
-        protocol_->CloseAudioChannel();
+        protocol_->CloseAudioChannel(false);
     }
 
     // Update the status bar immediately to show the network state
@@ -501,8 +515,7 @@ void Application::InitializeProtocol() {
         }
     });
     
-    protocol_->OnAudioChannelOpened([this, codec, &board]() {
-        board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+    protocol_->OnAudioChannelOpened([this, codec]() {
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG, "Server sample rate %d does not match device output sample rate %d, resampling may cause distortion",
                 protocol_->server_sample_rate(), codec->output_sample_rate());
@@ -529,9 +542,18 @@ void Application::InitializeProtocol() {
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() {
+                auto to_idle = cJSON_GetObjectItem(root, "to_idle");
+                bool force_idle = false;
+                if (cJSON_IsBool(to_idle)) {
+                    force_idle = cJSON_IsTrue(to_idle);
+                } else if (cJSON_IsNumber(to_idle)) {
+                    force_idle = (to_idle->valueint != 0);
+                } else if (cJSON_IsString(to_idle) && to_idle->valuestring != nullptr) {
+                    force_idle = (strcmp(to_idle->valuestring, "true") == 0 || strcmp(to_idle->valuestring, "1") == 0);
+                }
+                Schedule([this, force_idle]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
-                        if (listening_mode_ == kListeningModeManualStop) {
+                        if (force_idle || listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
                             SetDeviceState(kDeviceStateListening);
@@ -706,7 +728,8 @@ void Application::HandleToggleChatEvent() {
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
     } else if (state == kDeviceStateListening) {
-        protocol_->CloseAudioChannel();
+        protocol_->SendStopListening();
+        SetDeviceState(kDeviceStateIdle);
     }
 }
 
@@ -864,6 +887,7 @@ void Application::HandleStateChangedEvent() {
     switch (new_state) {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
+            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
             display->SetStatus(Lang::Strings::STANDBY);
             display->ClearChatMessages();  // Clear messages first
             display->SetEmotion("neutral"); // Then set emotion (wechat mode checks child count)
@@ -876,6 +900,7 @@ void Application::HandleStateChangedEvent() {
             display->SetChatMessage("system", "");
             break;
         case kDeviceStateListening:
+            board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
 
@@ -907,6 +932,7 @@ void Application::HandleStateChangedEvent() {
             }
             break;
         case kDeviceStateSpeaking:
+            board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
             display->SetStatus(Lang::Strings::SPEAKING);
 
             if (listening_mode_ != kListeningModeRealtime) {
@@ -1043,18 +1069,20 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
     } else if (state == kDeviceStateListening) {   
         Schedule([this]() {
             if (protocol_) {
-                protocol_->CloseAudioChannel();
+                protocol_->SendStopListening();
+                SetDeviceState(kDeviceStateIdle);
             }
         });
     }
 }
 
 bool Application::CanEnterSleepMode() {
-    if (GetDeviceState() != kDeviceStateIdle) {
+    if (protocol_) {
+        // Always-on transport mode: keep device awake.
         return false;
     }
 
-    if (protocol_ && protocol_->IsAudioChannelOpened()) {
+    if (GetDeviceState() != kDeviceStateIdle) {
         return false;
     }
 
@@ -1116,4 +1144,3 @@ void Application::ResetProtocol() {
         protocol_.reset();
     });
 }
-

@@ -14,15 +14,43 @@
 
 WebsocketProtocol::WebsocketProtocol() {
     event_group_handle_ = xEventGroupCreate();
+
+    // Initialize reconnect timer
+    esp_timer_create_args_t reconnect_timer_args = {
+        .callback = [](void* arg) {
+            auto* protocol = static_cast<WebsocketProtocol*>(arg);
+            auto alive = protocol->alive_;
+            Application::GetInstance().Schedule([protocol, alive]() {
+                if (!*alive) {
+                    return;
+                }
+                ESP_LOGI(TAG, "Reconnecting to websocket server");
+                protocol->Start();
+            });
+        },
+        .arg = this,
+    };
+    esp_timer_create(&reconnect_timer_args, &reconnect_timer_);
 }
 
 WebsocketProtocol::~WebsocketProtocol() {
-    vEventGroupDelete(event_group_handle_);
+    // Mark as dead first to prevent any pending scheduled tasks from executing
+    *alive_ = false;
+
+    if (reconnect_timer_ != nullptr) {
+        esp_timer_stop(reconnect_timer_);
+        esp_timer_delete(reconnect_timer_);
+    }
+
+    websocket_.reset();
+
+    if (event_group_handle_ != nullptr) {
+        vEventGroupDelete(event_group_handle_);
+    }
 }
 
 bool WebsocketProtocol::Start() {
-    // Only connect to server when audio channel is needed
-    return true;
+    return StartWebSocketClient(false);
 }
 
 bool WebsocketProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
@@ -71,8 +99,18 @@ bool WebsocketProtocol::SendText(const std::string& text) {
     return true;
 }
 
+void WebsocketProtocol::SendCustomHeartbeat() {
+    if (websocket_ == nullptr || !websocket_->IsConnected() || session_id_.empty()) {
+        return;
+    }
+    std::string message = "{\"type\":\"custom\",\"session_id\":\"" + session_id_ + "\"}";
+    if (!websocket_->Send(message)) {
+        ESP_LOGW(TAG, "Failed to send custom heartbeat");
+    }
+}
+
 bool WebsocketProtocol::IsAudioChannelOpened() const {
-    return websocket_ != nullptr && websocket_->IsConnected() && !error_occurred_ && !IsTimeout();
+    return websocket_ != nullptr && websocket_->IsConnected() && !error_occurred_;
 }
 
 void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
@@ -81,6 +119,14 @@ void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
 }
 
 bool WebsocketProtocol::OpenAudioChannel() {
+    return StartWebSocketClient(true);
+}
+
+bool WebsocketProtocol::StartWebSocketClient(bool report_error) {
+    if (IsAudioChannelOpened()) {
+        return true;
+    }
+
     Settings settings("websocket", false);
     std::string url = settings.GetString("url");
     std::string token = settings.GetString("token");
@@ -89,12 +135,28 @@ bool WebsocketProtocol::OpenAudioChannel() {
         version_ = version;
     }
 
+    if (url.empty()) {
+        ESP_LOGW(TAG, "Websocket URL is not specified");
+        if (report_error) {
+            SetError(Lang::Strings::SERVER_NOT_FOUND);
+        }
+        return false;
+    }
+
     error_occurred_ = false;
+    session_id_.clear();
+    xEventGroupClearBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
+
+    websocket_.reset();
 
     auto network = Board::GetInstance().GetNetwork();
     websocket_ = network->CreateWebSocket(1);
     if (websocket_ == nullptr) {
         ESP_LOGE(TAG, "Failed to create websocket");
+        if (report_error) {
+            SetError(Lang::Strings::SERVER_ERROR);
+        }
+        ScheduleReconnect();
         return false;
     }
 
@@ -148,6 +210,10 @@ bool WebsocketProtocol::OpenAudioChannel() {
         } else {
             // Parse JSON data
             auto root = cJSON_Parse(data);
+            if (root == nullptr) {
+                ESP_LOGE(TAG, "Failed to parse JSON data");
+                return;
+            }
             auto type = cJSON_GetObjectItem(root, "type");
             if (cJSON_IsString(type)) {
                 if (strcmp(type->valuestring, "hello") == 0) {
@@ -166,22 +232,37 @@ bool WebsocketProtocol::OpenAudioChannel() {
     });
 
     websocket_->OnDisconnected([this]() {
+        if (!*alive_) {
+            return;
+        }
         ESP_LOGI(TAG, "Websocket disconnected");
+        if (on_disconnected_ != nullptr) {
+            on_disconnected_();
+        }
         if (on_audio_channel_closed_ != nullptr) {
             on_audio_channel_closed_();
         }
+        ScheduleReconnect();
     });
 
     ESP_LOGI(TAG, "Connecting to websocket server: %s with version: %d", url.c_str(), version_);
     if (!websocket_->Connect(url.c_str())) {
         ESP_LOGE(TAG, "Failed to connect to websocket server, code=%d", websocket_->GetLastError());
-        SetError(Lang::Strings::SERVER_NOT_CONNECTED);
+        if (report_error) {
+            SetError(Lang::Strings::SERVER_NOT_CONNECTED);
+        }
+        ScheduleReconnect();
         return false;
     }
 
     // Send hello message to describe the client
     auto message = GetHelloMessage();
-    if (!SendText(message)) {
+    if (!websocket_->Send(message)) {
+        ESP_LOGE(TAG, "Failed to send hello message");
+        if (report_error) {
+            SetError(Lang::Strings::SERVER_ERROR);
+        }
+        ScheduleReconnect();
         return false;
     }
 
@@ -189,8 +270,19 @@ bool WebsocketProtocol::OpenAudioChannel() {
     EventBits_t bits = xEventGroupWaitBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT, pdTRUE, pdFALSE, pdMS_TO_TICKS(10000));
     if (!(bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT)) {
         ESP_LOGE(TAG, "Failed to receive server hello");
-        SetError(Lang::Strings::SERVER_TIMEOUT);
+        websocket_.reset();
+        if (report_error) {
+            SetError(Lang::Strings::SERVER_TIMEOUT);
+        }
+        ScheduleReconnect();
         return false;
+    }
+
+    esp_timer_stop(reconnect_timer_);
+    last_incoming_time_ = std::chrono::steady_clock::now();
+
+    if (on_connected_ != nullptr) {
+        on_connected_();
     }
 
     if (on_audio_channel_opened_ != nullptr) {
@@ -198,6 +290,14 @@ bool WebsocketProtocol::OpenAudioChannel() {
     }
 
     return true;
+}
+
+void WebsocketProtocol::ScheduleReconnect() {
+    if (reconnect_timer_ == nullptr) {
+        return;
+    }
+    esp_timer_stop(reconnect_timer_);
+    esp_timer_start_once(reconnect_timer_, WEBSOCKET_RECONNECT_INTERVAL_MS * 1000ULL);
 }
 
 std::string WebsocketProtocol::GetHelloMessage() {
