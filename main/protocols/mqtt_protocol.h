@@ -20,6 +20,7 @@
 
 #define MQTT_PING_INTERVAL_SECONDS 90
 #define MQTT_RECONNECT_INTERVAL_MS 60000
+#define MQTT_UDP_KEEPALIVE_INTERVAL_MS 15000
 
 #define MQTT_PROTOCOL_SERVER_HELLO_EVENT (1 << 0)
 
@@ -52,8 +53,12 @@ private:
     uint32_t local_sequence_;
     uint32_t remote_sequence_;
     esp_timer_handle_t reconnect_timer_;
+    esp_timer_handle_t udp_keepalive_timer_ = nullptr;
 
     void ScheduleReconnect();
+    void StartUdpKeepAlive();
+    void StopUdpKeepAlive();
+    bool SendUdpKeepAlive();
     bool StartMqttClient(bool report_error=false);
     bool OpenAudioChannelInternal(bool report_error);
     void ParseServerHello(const cJSON* root);

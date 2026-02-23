@@ -29,6 +29,22 @@ MqttProtocol::MqttProtocol() {
         .arg = this,
     };
     esp_timer_create(&reconnect_timer_args, &reconnect_timer_);
+
+    // Initialize UDP keepalive timer
+    esp_timer_create_args_t udp_keepalive_timer_args = {
+        .callback = [](void* arg) {
+            auto* protocol = static_cast<MqttProtocol*>(arg);
+            auto alive = protocol->alive_;
+            Application::GetInstance().Schedule([protocol, alive]() {
+                if (!*alive) {
+                    return;
+                }
+                protocol->SendUdpKeepAlive();
+            });
+        },
+        .arg = this,
+    };
+    esp_timer_create(&udp_keepalive_timer_args, &udp_keepalive_timer_);
 }
 
 MqttProtocol::~MqttProtocol() {
@@ -40,6 +56,10 @@ MqttProtocol::~MqttProtocol() {
     if (reconnect_timer_ != nullptr) {
         esp_timer_stop(reconnect_timer_);
         esp_timer_delete(reconnect_timer_);
+    }
+    if (udp_keepalive_timer_ != nullptr) {
+        esp_timer_stop(udp_keepalive_timer_);
+        esp_timer_delete(udp_keepalive_timer_);
     }
 
     udp_.reset();
@@ -69,6 +89,35 @@ void MqttProtocol::ScheduleReconnect() {
     }
     esp_timer_stop(reconnect_timer_);
     esp_timer_start_once(reconnect_timer_, MQTT_RECONNECT_INTERVAL_MS * 1000ULL);
+}
+
+void MqttProtocol::StartUdpKeepAlive() {
+    if (udp_keepalive_timer_ == nullptr) {
+        return;
+    }
+    esp_timer_stop(udp_keepalive_timer_);
+    esp_timer_start_periodic(udp_keepalive_timer_, MQTT_UDP_KEEPALIVE_INTERVAL_MS * 1000ULL);
+}
+
+void MqttProtocol::StopUdpKeepAlive() {
+    if (udp_keepalive_timer_ == nullptr) {
+        return;
+    }
+    esp_timer_stop(udp_keepalive_timer_);
+}
+
+bool MqttProtocol::SendUdpKeepAlive() {
+    std::lock_guard<std::mutex> lock(channel_mutex_);
+    if (udp_ == nullptr || aes_nonce_.size() < 16) {
+        return false;
+    }
+
+    // Send a minimal valid encrypted packet (0-byte audio payload) to keep NAT mapping alive.
+    std::string nonce(aes_nonce_);
+    *(uint16_t*)&nonce[2] = htons(0);
+    *(uint32_t*)&nonce[8] = htonl((uint32_t)(esp_timer_get_time() / 1000ULL));
+    *(uint32_t*)&nonce[12] = htonl(++local_sequence_);
+    return udp_->Send(nonce) > 0;
 }
 
 bool MqttProtocol::StartMqttClient(bool report_error) {
@@ -217,6 +266,7 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
 
 void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
     bool had_channel = false;
+    StopUdpKeepAlive();
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         had_channel = (udp_ != nullptr);
@@ -246,6 +296,7 @@ bool MqttProtocol::OpenAudioChannel() {
 
 bool MqttProtocol::OpenAudioChannelInternal(bool report_error) {
     if (IsAudioChannelOpened()) {
+        StartUdpKeepAlive();
         return true;
     }
 
@@ -332,6 +383,7 @@ bool MqttProtocol::OpenAudioChannelInternal(bool report_error) {
     });
 
     udp_->Connect(udp_server_, udp_port_);
+    StartUdpKeepAlive();
 
     if (on_audio_channel_opened_ != nullptr) {
         on_audio_channel_opened_();
