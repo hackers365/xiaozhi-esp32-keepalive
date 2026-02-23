@@ -25,6 +25,8 @@ static const char *TAG = "WifiBoard";
 
 // Connection timeout in seconds
 static constexpr int CONNECT_TIMEOUT_SEC = 60;
+// Reconnect retry interval in seconds after unexpected disconnect
+static constexpr int RECONNECT_INTERVAL_SEC = 60;
 
 WifiBoard::WifiBoard() {
     // Create connection timeout timer
@@ -36,12 +38,26 @@ WifiBoard::WifiBoard() {
         .skip_unhandled_events = true
     };
     esp_timer_create(&timer_args, &connect_timer_);
+
+    // Create reconnect retry timer
+    esp_timer_create_args_t reconnect_timer_args = {
+        .callback = OnWifiReconnectRetry,
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "wifi_reconnect_timer",
+        .skip_unhandled_events = true
+    };
+    esp_timer_create(&reconnect_timer_args, &reconnect_timer_);
 }
 
 WifiBoard::~WifiBoard() {
     if (connect_timer_) {
         esp_timer_stop(connect_timer_);
         esp_timer_delete(connect_timer_);
+    }
+    if (reconnect_timer_) {
+        esp_timer_stop(reconnect_timer_);
+        esp_timer_delete(reconnect_timer_);
     }
 }
 
@@ -93,6 +109,7 @@ void WifiBoard::TryWifiConnect() {
     if (have_ssid) {
         // Start connection attempt with timeout
         ESP_LOGI(TAG, "Starting WiFi connection attempt");
+        esp_timer_stop(reconnect_timer_);
         esp_timer_start_once(connect_timer_, CONNECT_TIMEOUT_SEC * 1000000ULL);
         WifiManager::GetInstance().StartStation();
     } else {
@@ -108,6 +125,7 @@ void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
         case NetworkEvent::Connected:
             // Stop timeout timer
             esp_timer_stop(connect_timer_);
+            esp_timer_stop(reconnect_timer_);
 #ifdef CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
             // make sure blufi resources has been released
             Blufi::GetInstance().deinit();
@@ -123,14 +141,26 @@ void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
             break;
         case NetworkEvent::Disconnected:
             ESP_LOGW(TAG, "WiFi disconnected");
+            if (!in_config_mode_ && !WifiManager::GetInstance().IsConfigMode()) {
+                auto& ssid_manager = SsidManager::GetInstance();
+                if (!ssid_manager.GetSsidList().empty()) {
+                    if (!esp_timer_is_active(reconnect_timer_)) {
+                        // Explicitly trigger reconnect once, then keep retrying every 60s.
+                        WifiManager::GetInstance().StartStation();
+                        esp_timer_start_periodic(reconnect_timer_, RECONNECT_INTERVAL_SEC * 1000000ULL);
+                    }
+                }
+            }
             break;
         case NetworkEvent::WifiConfigModeEnter:
             ESP_LOGI(TAG, "WiFi config mode entered");
             in_config_mode_ = true;
+            esp_timer_stop(reconnect_timer_);
             break;
         case NetworkEvent::WifiConfigModeExit:
             ESP_LOGI(TAG, "WiFi config mode exited");
             in_config_mode_ = false;
+            esp_timer_stop(reconnect_timer_);
             // Try to connect with the new credentials
             TryWifiConnect();
             break;
@@ -153,11 +183,31 @@ void WifiBoard::OnWifiConnectTimeout(void* arg) {
     ESP_LOGW(TAG, "WiFi connection timeout, entering config mode");
 
     WifiManager::GetInstance().StopStation();
+    esp_timer_stop(board->reconnect_timer_);
     board->StartWifiConfigMode();
+}
+
+void WifiBoard::OnWifiReconnectRetry(void* arg) {
+    auto* board = static_cast<WifiBoard*>(arg);
+    auto& wifi_manager = WifiManager::GetInstance();
+
+    if (board->in_config_mode_ || wifi_manager.IsConfigMode()) {
+        esp_timer_stop(board->reconnect_timer_);
+        return;
+    }
+
+    if (wifi_manager.IsConnected()) {
+        esp_timer_stop(board->reconnect_timer_);
+        return;
+    }
+
+    ESP_LOGI(TAG, "WiFi still disconnected, retrying station reconnect");
+    wifi_manager.StartStation();
 }
 
 void WifiBoard::StartWifiConfigMode() {
     in_config_mode_ = true;
+    esp_timer_stop(reconnect_timer_);
     // Transition to wifi configuring state
     Application::GetInstance().SetDeviceState(kDeviceStateWifiConfiguring);
 #ifdef CONFIG_USE_HOTSPOT_WIFI_PROVISIONING
@@ -215,6 +265,7 @@ void WifiBoard::EnterWifiConfigMode() {
 
             // Stop any ongoing connection attempt
             esp_timer_stop(board->connect_timer_);
+            esp_timer_stop(board->reconnect_timer_);
             WifiManager::GetInstance().StopStation();
 
             // Enter config mode
@@ -232,6 +283,7 @@ void WifiBoard::EnterWifiConfigMode() {
 
     // Stop any ongoing connection attempt
     esp_timer_stop(connect_timer_);
+    esp_timer_stop(reconnect_timer_);
     WifiManager::GetInstance().StopStation();
 
     StartWifiConfigMode();
