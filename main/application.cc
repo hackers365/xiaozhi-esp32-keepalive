@@ -18,6 +18,7 @@
 #include <font_awesome.h>
 
 #define TAG "Application"
+#define CUSTOM_HEARTBEAT_INTERVAL_SECONDS 30
 
 
 Application::Application() {
@@ -246,8 +247,15 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            heartbeat_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
+
+            if (heartbeat_ticks_ % CUSTOM_HEARTBEAT_INTERVAL_SECONDS == 0) {
+                if (protocol_ && protocol_->IsAudioChannelOpened() && !protocol_->session_id().empty()) {
+                    protocol_->SendCustomHeartbeat();
+                }
+            }
         
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
@@ -534,9 +542,18 @@ void Application::InitializeProtocol() {
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() {
+                auto to_idle = cJSON_GetObjectItem(root, "to_idle");
+                bool force_idle = false;
+                if (cJSON_IsBool(to_idle)) {
+                    force_idle = cJSON_IsTrue(to_idle);
+                } else if (cJSON_IsNumber(to_idle)) {
+                    force_idle = (to_idle->valueint != 0);
+                } else if (cJSON_IsString(to_idle) && to_idle->valuestring != nullptr) {
+                    force_idle = (strcmp(to_idle->valuestring, "true") == 0 || strcmp(to_idle->valuestring, "1") == 0);
+                }
+                Schedule([this, force_idle]() {
                     if (GetDeviceState() == kDeviceStateSpeaking) {
-                        if (listening_mode_ == kListeningModeManualStop) {
+                        if (force_idle || listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {
                             SetDeviceState(kDeviceStateListening);

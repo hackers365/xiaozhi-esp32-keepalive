@@ -238,6 +238,16 @@ bool MqttProtocol::SendText(const std::string& text) {
     return true;
 }
 
+void MqttProtocol::SendCustomHeartbeat() {
+    if (mqtt_ == nullptr || !mqtt_->IsConnected() || publish_topic_.empty() || session_id_.empty()) {
+        return;
+    }
+    std::string message = "{\"type\":\"custom\",\"session_id\":\"" + session_id_ + "\"}";
+    if (!mqtt_->Publish(publish_topic_, message)) {
+        ESP_LOGW(TAG, "Failed to publish custom heartbeat");
+    }
+}
+
 bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
     std::lock_guard<std::mutex> lock(channel_mutex_);
     if (udp_ == nullptr) {

@@ -99,6 +99,16 @@ bool WebsocketProtocol::SendText(const std::string& text) {
     return true;
 }
 
+void WebsocketProtocol::SendCustomHeartbeat() {
+    if (websocket_ == nullptr || !websocket_->IsConnected() || session_id_.empty()) {
+        return;
+    }
+    std::string message = "{\"type\":\"custom\",\"session_id\":\"" + session_id_ + "\"}";
+    if (!websocket_->Send(message)) {
+        ESP_LOGW(TAG, "Failed to send custom heartbeat");
+    }
+}
+
 bool WebsocketProtocol::IsAudioChannelOpened() const {
     return websocket_ != nullptr && websocket_->IsConnected() && !error_occurred_;
 }
