@@ -5,6 +5,7 @@
 #include <cstring>
 #include <vector>
 #include "esp_blufi_api.h"
+#include "esp_event.h"
 #include "esp_err.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -144,4 +145,6 @@ private:
     std::vector<wifi_ap_record_t> m_ap_records;
     bool m_scan_in_progress = false;
     bool m_scan_should_save_ssid = true;
+    bool m_scan_event_registered = false;
+    esp_event_handler_instance_t m_scan_event_instance = nullptr;
 };
