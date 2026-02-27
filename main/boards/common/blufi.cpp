@@ -146,6 +146,14 @@ esp_err_t Blufi::deinit() {
             return ESP_OK;
         }
         m_deinited = true;
+
+        if (m_scan_event_registered) {
+            esp_event_handler_instance_unregister(WIFI_EVENT, WIFI_EVENT_SCAN_DONE,
+                                                  m_scan_event_instance);
+            m_scan_event_registered = false;
+            m_scan_event_instance = nullptr;
+        }
+
         ret = _host_deinit();
         if (ret) {
             ESP_LOGE(BLUFI_TAG, "Host deinit failed: %s", esp_err_to_name(ret));
@@ -544,6 +552,19 @@ void Blufi::start_wifi_scan() {
 
     m_scan_in_progress = true;
 
+    if (!m_scan_event_registered) {
+        esp_err_t reg_err = esp_event_handler_instance_register(
+            WIFI_EVENT, WIFI_EVENT_SCAN_DONE, &Blufi::_wifi_scan_event_handler, this,
+            &m_scan_event_instance);
+        if (reg_err != ESP_OK) {
+            ESP_LOGE(BLUFI_TAG, "Failed to register scan event handler: %s",
+                     esp_err_to_name(reg_err));
+            m_scan_in_progress = false;
+            return;
+        }
+        m_scan_event_registered = true;
+    }
+
     // Get current WiFi mode
     wifi_mode_t current_mode;
     esp_err_t err = esp_wifi_get_mode(&current_mode);
@@ -564,12 +585,6 @@ void Blufi::start_wifi_scan() {
             m_scan_in_progress = false;
             return;
         }
-        // Register scan event handler
-        esp_event_handler_instance_t scan_event_instance;
-        esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                            &Blufi::_wifi_scan_event_handler, this,
-                                            &scan_event_instance);
-
         // Start scan
         err = esp_wifi_scan_start(NULL, false);
         if (err != ESP_OK) {
@@ -711,7 +726,6 @@ void Blufi::_handle_event(esp_blufi_cb_event_t event, esp_blufi_cb_param_t* para
             std::string password(reinterpret_cast<const char*>(m_sta_config.sta.password));
 
             SsidManager::GetInstance().AddSsid(ssid, password);
-            m_scan_should_save_ssid = false;
 
             m_sta_ssid_len = static_cast<int>(std::min(ssid.size(), sizeof(m_sta_ssid)));
             memcpy(m_sta_ssid, ssid.c_str(), m_sta_ssid_len);
@@ -865,9 +879,17 @@ void Blufi::_handle_event(esp_blufi_cb_event_t event, esp_blufi_cb_param_t* para
             break;
         case ESP_BLUFI_EVENT_GET_WIFI_LIST: {
             ESP_LOGI(BLUFI_TAG, "BLUFI get wifi list");
-            while (m_scan_in_progress) {
-                vTaskDelay(pdMS_TO_TICKS(500));
+            m_scan_should_save_ssid = true;
+            if (!m_scan_in_progress) {
+                start_wifi_scan();
             }
+
+            int waited_ms = 0;
+            while (m_scan_in_progress && waited_ms < 10000) {
+                vTaskDelay(pdMS_TO_TICKS(200));
+                waited_ms += 200;
+            }
+
             _send_wifi_list();
             break;
         }
