@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - '*' # only run on tag push
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -35,8 +36,8 @@ jobs:
         run: |
           EVENT_NAME="${{ github.event_name }}"
 
-          # 当前 workflow 只在 tag push 触发，编译全部变体（太极派由专属流程处理）
-          if [[ "$EVENT_NAME" == "push" ]]; then
+          # tag push / 手动触发：编译全部变体（太极派由专属流程处理）
+          if [[ "$EVENT_NAME" == "push" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
             FILTERED=$(echo "$ALL_VARIANTS" | jq -c 'map(select(.board != "taiji-pi-s3"))')
             echo "variants=$FILTERED" >> $GITHUB_OUTPUT
             exit 0
