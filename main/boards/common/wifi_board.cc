@@ -182,9 +182,6 @@ void WifiBoard::OnWifiConnectTimeout(void* arg) {
     auto* board = static_cast<WifiBoard*>(arg);
     ESP_LOGW(TAG, "WiFi connection timeout, entering config mode");
 
-    // Mark config mode before stopping station to avoid Disconnected handler
-    // kicking off a reconnect loop while we are switching provisioning mode.
-    board->in_config_mode_ = true;
     WifiManager::GetInstance().StopStation();
     esp_timer_stop(board->reconnect_timer_);
     board->StartWifiConfigMode();
