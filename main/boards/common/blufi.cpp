@@ -611,7 +611,8 @@ void Blufi::start_wifi_scan() {
 
 void Blufi::_send_wifi_list() {
     if (m_ap_records.empty()) {
-        ESP_LOGW(BLUFI_TAG, "No AP records available to send");
+        ESP_LOGW(BLUFI_TAG, "No AP records available to send, sending empty list");
+        esp_blufi_send_wifi_list(0, nullptr);
         return;
     }
 
@@ -888,6 +889,14 @@ void Blufi::_handle_event(esp_blufi_cb_event_t event, esp_blufi_cb_param_t* para
             while (m_scan_in_progress && waited_ms < 10000) {
                 vTaskDelay(pdMS_TO_TICKS(200));
                 waited_ms += 200;
+            }
+
+            if (m_scan_in_progress) {
+                ESP_LOGW(BLUFI_TAG,
+                         "WiFi list scan wait timeout after %d ms, sending cached/empty list",
+                         waited_ms);
+            } else {
+                ESP_LOGI(BLUFI_TAG, "WiFi list scan completed in %d ms", waited_ms);
             }
 
             _send_wifi_list();
