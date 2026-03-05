@@ -890,6 +890,14 @@ void Blufi::_handle_event(esp_blufi_cb_event_t event, esp_blufi_cb_param_t* para
                 waited_ms += 200;
             }
 
+            if (m_scan_in_progress) {
+                ESP_LOGW(BLUFI_TAG,
+                         "WiFi list scan wait timeout after %d ms, sending cached/empty list",
+                         waited_ms);
+            } else {
+                ESP_LOGI(BLUFI_TAG, "WiFi list scan completed in %d ms", waited_ms);
+            }
+
             _send_wifi_list();
             break;
         }
