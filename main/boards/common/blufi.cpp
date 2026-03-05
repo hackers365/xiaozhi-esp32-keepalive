@@ -611,8 +611,7 @@ void Blufi::start_wifi_scan() {
 
 void Blufi::_send_wifi_list() {
     if (m_ap_records.empty()) {
-        ESP_LOGW(BLUFI_TAG, "No AP records available to send, sending empty list");
-        esp_blufi_send_wifi_list(0, nullptr);
+        ESP_LOGW(BLUFI_TAG, "No AP records available to send");
         return;
     }
 
